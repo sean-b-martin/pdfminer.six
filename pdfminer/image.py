@@ -1,8 +1,10 @@
+import io
 import os
 import os.path
 import struct
+from abc import ABC, abstractmethod
 from io import BytesIO
-from typing import BinaryIO, Literal, Tuple
+from typing import BinaryIO, Generic, Literal, Tuple, TypeVar
 
 from pdfminer.jbig2 import JBIG2StreamReader, JBIG2StreamWriter
 from pdfminer.layout import LTImage
@@ -30,6 +32,122 @@ PIL_ERROR_MESSAGE = (
 
 def align32(x: int) -> int:
     return ((x + 3) // 4) * 4
+
+
+def _fp_save_jpeg(fp: BinaryIO, image: LTImage) -> None:
+    """Save a JPEG encoded image to fp"""
+    data = image.stream.get_data()
+
+    if LITERAL_DEVICE_CMYK in image.colorspace:
+        try:
+            from PIL import Image, ImageChops  # type: ignore[import]
+        except ImportError:
+            raise ImportError(PIL_ERROR_MESSAGE)
+
+        ifp = BytesIO(data)
+        i = Image.open(ifp)
+        i = ImageChops.invert(i)
+        i = i.convert("RGB")
+        i.save(fp, "JPEG")
+    else:
+        fp.write(data)
+
+
+def _fp_save_jpeg2000(fp: BinaryIO, image: LTImage) -> None:
+    """Save a JPEG 2000 encoded image to fp"""
+    data = image.stream.get_data()
+
+    try:
+        from PIL import Image  # type: ignore[import]
+    except ImportError:
+        raise ImportError(PIL_ERROR_MESSAGE)
+
+    # if we just write the raw data, most image programs
+    # that I have tried cannot open the file. However,
+    # open and saving with PIL produces a file that
+    # seems to be easily opened by other programs
+    ifp = BytesIO(data)
+    i = Image.open(ifp)
+    i.save(fp, "JPEG2000")
+
+
+def _fp_save_jbig2(fp: BinaryIO, image: LTImage) -> None:
+    """Save a JBIG2 encoded image to fp"""
+    input_stream = BytesIO()
+
+    global_streams = []
+    filters = image.stream.get_filters()
+    for filter_name, params in filters:
+        if filter_name in LITERALS_JBIG2_DECODE:
+            global_streams.append(params["JBIG2Globals"].resolve())
+
+    if len(global_streams) > 1:
+        msg = (
+            "There should never be more than one JBIG2Globals "
+            "associated with a JBIG2 embedded image"
+        )
+        raise PDFValueError(msg)
+    if len(global_streams) == 1:
+        input_stream.write(global_streams[0].get_data().rstrip(b"\n"))
+    input_stream.write(image.stream.get_data())
+    input_stream.seek(0)
+    reader = JBIG2StreamReader(input_stream)
+    segments = reader.get_segments()
+
+    writer = JBIG2StreamWriter(fp)
+    writer.write_file(segments)
+
+
+def _fp_save_bmp(
+    fp: BinaryIO,
+    image: LTImage,
+    width: int,
+    height: int,
+    bytes_per_line: int,
+    bits: int,
+) -> None:
+    """Save a BMP encoded image to fp"""
+    bmp = BMPWriter(fp, bits, width, height)
+    data = image.stream.get_data()
+    i = 0
+    for y in range(height):
+        bmp.write_line(y, data[i : i + bytes_per_line])
+        i += bytes_per_line
+
+
+def _fp_save_bytes(fp: BinaryIO, image: LTImage) -> None:
+    """Save an image without encoding, just bytes to fp"""
+    width, height = image.srcsize
+    channels = len(image.stream.get_data()) / width / height / (image.bits / 8)
+
+    try:
+        from PIL import (
+            Image,  # type: ignore[import]
+            ImageOps,
+        )
+    except ImportError:
+        raise ImportError(PIL_ERROR_MESSAGE)
+
+    mode: Literal["1", "L", "RGB", "CMYK"]
+    if image.bits == 1:
+        mode = "1"
+    elif image.bits == 8 and channels == 1:
+        mode = "L"
+    elif image.bits == 8 and channels == 3:
+        mode = "RGB"
+    elif image.bits == 8 and channels == 4:
+        mode = "CMYK"
+
+    img = Image.frombytes(mode, image.srcsize, image.stream.get_data(), "raw")
+    if mode == "L":
+        img = ImageOps.invert(img)
+
+    img.save(fp)
+
+
+def _fp_save_raw(fp: BinaryIO, image: LTImage) -> None:
+    """Save an image with unknown encoding to fp"""
+    fp.write(image.stream.get_data())
 
 
 class BMPWriter:
@@ -92,19 +210,12 @@ class BMPWriter:
         self.fp.write(data)
 
 
-class ImageWriter:
-    """Write image to a file
+T = TypeVar("T")
 
-    Supports various image types: JPEG, JBIG2 and bitmaps
-    """
 
-    def __init__(self, outdir: str) -> None:
-        self.outdir = outdir
-        if not os.path.exists(self.outdir):
-            os.makedirs(self.outdir)
-
-    def export_image(self, image: LTImage) -> str:
-        """Save an LTImage to disk"""
+class ImageWriterBase(ABC, Generic[T]):
+    def export_image(self, image: LTImage) -> T:
+        """Save an LTImage"""
         (width, height) = image.srcsize
 
         filters = image.stream.get_filters()
@@ -115,7 +226,7 @@ class ImageWriter:
         elif filters[-1][0] in LITERALS_JPX_DECODE:
             name = self._save_jpeg2000(image)
 
-        elif self._is_jbig2_iamge(image):
+        elif self._is_jbig2_image(image):
             name = self._save_jbig2(image)
 
         elif image.bits == 1:
@@ -141,75 +252,78 @@ class ImageWriter:
 
         return name
 
+    @abstractmethod
+    def _save_jpeg(self, image: LTImage) -> T:
+        """Save a JPEG encoded image"""
+
+    @abstractmethod
+    def _save_jpeg2000(self, image: LTImage) -> T:
+        """Save a JPEG 2000 encoded image"""
+
+    @abstractmethod
+    def _save_jbig2(self, image: LTImage) -> T:
+        """Save a JBIG2 encoded image"""
+
+    @abstractmethod
+    def _save_bmp(
+        self,
+        image: LTImage,
+        width: int,
+        height: int,
+        bytes_per_line: int,
+        bits: int,
+    ) -> T:
+        """Save a BMP encoded image"""
+
+    @abstractmethod
+    def _save_bytes(self, image: LTImage) -> T:
+        """Save an image without encoding, just bytes"""
+
+    @abstractmethod
+    def _save_raw(self, image: LTImage) -> T:
+        """Save an image with unknown encoding"""
+
+    @staticmethod
+    def _is_jbig2_image(image: LTImage) -> bool:
+        filters = image.stream.get_filters()
+        for filter_name, params in filters:
+            if filter_name in LITERALS_JBIG2_DECODE:
+                return True
+        return False
+
+
+class ImageWriter(ImageWriterBase[str]):
+    """Write image to a file
+
+    Supports various image types: JPEG, JBIG2 and bitmaps
+    """
+
+    def __init__(self, outdir: str) -> None:
+        super().__init__()
+        self.outdir = outdir
+        if not os.path.exists(self.outdir):
+            os.makedirs(self.outdir)
+
     def _save_jpeg(self, image: LTImage) -> str:
         """Save a JPEG encoded image"""
-        data = image.stream.get_data()
-
         name, path = self._create_unique_image_name(image, ".jpg")
         with open(path, "wb") as fp:
-            if LITERAL_DEVICE_CMYK in image.colorspace:
-                try:
-                    from PIL import Image, ImageChops  # type: ignore[import]
-                except ImportError:
-                    raise ImportError(PIL_ERROR_MESSAGE)
-
-                ifp = BytesIO(data)
-                i = Image.open(ifp)
-                i = ImageChops.invert(i)
-                i = i.convert("RGB")
-                i.save(fp, "JPEG")
-            else:
-                fp.write(data)
+            _fp_save_jpeg(fp, image)
 
         return name
 
     def _save_jpeg2000(self, image: LTImage) -> str:
         """Save a JPEG 2000 encoded image"""
-        data = image.stream.get_data()
-
         name, path = self._create_unique_image_name(image, ".jp2")
         with open(path, "wb") as fp:
-            try:
-                from PIL import Image  # type: ignore[import]
-            except ImportError:
-                raise ImportError(PIL_ERROR_MESSAGE)
-
-            # if we just write the raw data, most image programs
-            # that I have tried cannot open the file. However,
-            # open and saving with PIL produces a file that
-            # seems to be easily opened by other programs
-            ifp = BytesIO(data)
-            i = Image.open(ifp)
-            i.save(fp, "JPEG2000")
+            _fp_save_jpeg2000(fp, image)
         return name
 
     def _save_jbig2(self, image: LTImage) -> str:
         """Save a JBIG2 encoded image"""
         name, path = self._create_unique_image_name(image, ".jb2")
         with open(path, "wb") as fp:
-            input_stream = BytesIO()
-
-            global_streams = []
-            filters = image.stream.get_filters()
-            for filter_name, params in filters:
-                if filter_name in LITERALS_JBIG2_DECODE:
-                    global_streams.append(params["JBIG2Globals"].resolve())
-
-            if len(global_streams) > 1:
-                msg = (
-                    "There should never be more than one JBIG2Globals "
-                    "associated with a JBIG2 embedded image"
-                )
-                raise PDFValueError(msg)
-            if len(global_streams) == 1:
-                input_stream.write(global_streams[0].get_data().rstrip(b"\n"))
-            input_stream.write(image.stream.get_data())
-            input_stream.seek(0)
-            reader = JBIG2StreamReader(input_stream)
-            segments = reader.get_segments()
-
-            writer = JBIG2StreamWriter(fp)
-            writer.write_file(segments)
+            _fp_save_jbig2(fp, image)
         return name
 
     def _save_bmp(
@@ -223,43 +337,14 @@ class ImageWriter:
         """Save a BMP encoded image"""
         name, path = self._create_unique_image_name(image, ".bmp")
         with open(path, "wb") as fp:
-            bmp = BMPWriter(fp, bits, width, height)
-            data = image.stream.get_data()
-            i = 0
-            for y in range(height):
-                bmp.write_line(y, data[i : i + bytes_per_line])
-                i += bytes_per_line
+            _fp_save_bmp(fp, image, width, height, bytes_per_line, bits)
         return name
 
     def _save_bytes(self, image: LTImage) -> str:
         """Save an image without encoding, just bytes"""
         name, path = self._create_unique_image_name(image, ".jpg")
-        width, height = image.srcsize
-        channels = len(image.stream.get_data()) / width / height / (image.bits / 8)
         with open(path, "wb") as fp:
-            try:
-                from PIL import (
-                    Image,  # type: ignore[import]
-                    ImageOps,
-                )
-            except ImportError:
-                raise ImportError(PIL_ERROR_MESSAGE)
-
-            mode: Literal["1", "L", "RGB", "CMYK"]
-            if image.bits == 1:
-                mode = "1"
-            elif image.bits == 8 and channels == 1:
-                mode = "L"
-            elif image.bits == 8 and channels == 3:
-                mode = "RGB"
-            elif image.bits == 8 and channels == 4:
-                mode = "CMYK"
-
-            img = Image.frombytes(mode, image.srcsize, image.stream.get_data(), "raw")
-            if mode == "L":
-                img = ImageOps.invert(img)
-
-            img.save(fp)
+            _fp_save_bytes(fp, image)
 
         return name
 
@@ -269,16 +354,8 @@ class ImageWriter:
         name, path = self._create_unique_image_name(image, ext)
 
         with open(path, "wb") as fp:
-            fp.write(image.stream.get_data())
+            _fp_save_raw(fp, image)
         return name
-
-    @staticmethod
-    def _is_jbig2_iamge(image: LTImage) -> bool:
-        filters = image.stream.get_filters()
-        for filter_name, params in filters:
-            if filter_name in LITERALS_JBIG2_DECODE:
-                return True
-        return False
 
     def _create_unique_image_name(self, image: LTImage, ext: str) -> Tuple[str, str]:
         name = image.name + ext
@@ -289,3 +366,37 @@ class ImageWriter:
             path = os.path.join(self.outdir, name)
             img_index += 1
         return name, path
+
+
+class ImageWriterBytes(ImageWriterBase[bytes]):
+    def _save_jpeg(self, image: LTImage) -> bytes:
+        fp = io.BytesIO()
+        _fp_save_jpeg(fp, image)
+        return fp.getvalue()
+
+    def _save_jpeg2000(self, image: LTImage) -> bytes:
+        fp = io.BytesIO()
+        _fp_save_jpeg2000(fp, image)
+        return fp.getvalue()
+
+    def _save_jbig2(self, image: LTImage) -> bytes:
+        fp = io.BytesIO()
+        _fp_save_jbig2(fp, image)
+        return fp.getvalue()
+
+    def _save_bmp(
+        self, image: LTImage, width: int, height: int, bytes_per_line: int, bits: int
+    ) -> bytes:
+        fp = io.BytesIO()
+        _fp_save_bmp(fp, image, width, height, bytes_per_line, bits)
+        return fp.getvalue()
+
+    def _save_bytes(self, image: LTImage) -> bytes:
+        fp = io.BytesIO()
+        _fp_save_bytes(fp, image)
+        return fp.getvalue()
+
+    def _save_raw(self, image: LTImage) -> bytes:
+        fp = io.BytesIO()
+        _fp_save_raw(fp, image)
+        return fp.getvalue()
